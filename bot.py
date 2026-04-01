@@ -14,7 +14,13 @@ from telegram.ext import (
 )
 import re
 import spacy
+from db.db import init_db, get_or_create_user
+from profile_handlers import (
+    profile_command, settings_command,
+    _make_set_handler
+)
 load_dotenv()
+init_db()
 Token = os.environ["TELEGRAM_BOT_TOKEN"]
 API_BASE_URL = "http://localhost:8086"
 WEATHER_PATH = "/api/info/weather"
@@ -24,6 +30,8 @@ nlp = spacy.load("uk_core_news_sm")
 WEATHER_KW = ["погода", "weather", "прогноз", "температура", "погоди"]
 CURRENCY_KW = ["exchange", "currency", "валюта", "валют", "курс"]
 CURRENCY_CODES = ["usd", "eur", "uah", "gbp", "pln", "chf", "jpy"]
+
+
 def detect_intent(text: str) -> str:
     lower = text.lower()
     if any(w in lower for w in WEATHER_KW):
@@ -35,7 +43,6 @@ def detect_intent(text: str) -> str:
 def extract_entities(text: str) -> dict:
     doc = nlp(text)
     result = {}
-
     for ent in doc.ents:
         if ent.label_ == "LOC" and "city" not in result:
             result["city"] = ent.text
@@ -110,7 +117,7 @@ async def format_currency(data: Dict[str, Any], target: Optional[str] = None) ->
         lines.append(f"{base}={rates[code]}{code}")
     return "\n".join(lines)
 
-async def call_java_api(path: str, params: Dict[str, Any]):
+async def call_api(path: str, params: Dict[str, Any]):
     logger.info("Java requset: %s", path)
     url =f"{API_BASE_URL.rstrip('/')}{path}"
     try:
@@ -130,18 +137,20 @@ async def call_java_api(path: str, params: Dict[str, Any]):
 
         logger.exception("JSON parse error: %s", e)
         raise RuntimeError("Java API повернув помилкові або пошкоджені дані.")
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    uname = update.effective_user.username or update.effective_user.first_name
+    get_or_create_user(uid, uname)
     text = (
         "Привіт!👋\n\n"
-        "Я прийшов захопити твій розум 😂\n\n"
-        "Жартую! Я твій персональний асистент який здатен надавати інформацію відповідно до запитів!\n\n"
-        "Команди:\n\n" 
-        "/weather <місто> — погода в місті\n\n"
-        "/currency [BASE]  — курс валют\n\n"
-        "/currency [BASE] [Target]  — курс конкретної валюти\n\n"
-        "Приклади:\n\n"
-        "/weather Kyiv\n\n"
-        "/currency USD\n\n")
+        "Я твій персональний асистент!\n\n"
+        "Команди:\n"
+        "/weather <місто>   — погода\n"
+        "/currency <валюта> — курс валют\n"
+        "/profile           — твій профіль\n"
+        "/settings          — налаштування\n\n"
+        "Або пиши просто текстом: «Погода Київ»"
+    )
     await update.message.reply_text(text)
 async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.info("Weather command: performs")
@@ -150,7 +159,7 @@ async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     city = " ".join(context.args).strip()
     try:
-        data = await call_java_api(WEATHER_PATH, {"city": city})
+        data = await call_api(WEATHER_PATH, {"city": city})
         formated_data = await format_weather(city, data)
         await update.message.reply_text(str(formated_data))
     except Exception as e:
@@ -170,7 +179,7 @@ async def currency_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         target = context.args[1].upper()
 
     try:
-        data = await call_java_api(CURRENCY_PATH, {"base": base_code})
+        data = await call_api(CURRENCY_PATH, {"base": base_code})
         logger.info("Data: %s", data)
         fomatted_currency = await format_currency(data, target=target)
         await update.message.reply_text(str(fomatted_currency))
@@ -178,38 +187,40 @@ async def currency_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         logger.exception("Exception: %s", e)
         await  update.message.reply_text("Помилка при отриманні інформації про курс валют.")
 
-def extract_city_from_text(text: str) -> str | None:
-    pattern = r"^.*?(?:погода|weather|температура|прогноз(?:\s+погоди)?)\s+(?:в\s+)?([A-Za-zА-Яа-яІіЇїЄєҐґ'`\-\s]+?)\s*[!?.,]?$"
-    matched_value = re.search(pattern, text.strip(), flags=re.IGNORECASE)
-    if matched_value:
-        city = matched_value.group(1).strip()
-        return city
-    return None
-def extract_currency_base (text: str) -> str | None:
-    pattern = f"\b[a-b]\b{3}"
-    matched_value = re.search(pattern, text.strip(), flags=re.IGNORECASE)
-    if matched_value:
-        currency = matched_value.group(1).strip()
-        return currency
-    return None
-async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+# def extract_city_from_text(text: str) -> str | None:
+#     pattern = r"^.*?(?:погода|weather|температура|прогноз(?:\s+погоди)?)\s+(?:в\s+)?([A-Za-zА-Яа-яІіЇїЄєҐґ'`\-\s]+?)\s*[!?.,]?$"
+#     matched_value = re.search(pattern, text.strip(), flags=re.IGNORECASE)
+#     if matched_value:
+#         city = matched_value.group(1).strip()
+#         return city
+#     return None
+# def extract_currency_base (text: str) -> str | None:
+#     pattern = f"\b[a-b]\b{3}"
+#     matched_value = re.search(pattern, text.strip(), flags=re.IGNORECASE)
+#     if matched_value:
+#         currency = matched_value.group(1).strip()
+#         return currency
+#     return None
+async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_message or not update.effective_message.text:
         return
-
+    uid = update.effective_user.id
+    uname = update.effective_user.username or update.effective_user.first_name
+    user = get_or_create_user(uid, uname)
     text = update.effective_message.text
-    intent = detect_intent(text)          # ← spaCy intent
-    entities = extract_entities(text)     # ← spaCy NER
+    intent = detect_intent(text)
+    entities = extract_entities(text)
 
     if intent == "weather":
-        city = entities.get("city")
+        city = entities.get("city") or user.get("city")
         if not city:
             await update.effective_message.reply_text(
                 "Зрозумів, що питаєш про погоду.\n"
-                "Напиши місто, наприклад: Погода Київ"
+                "Напиши місто або збережи його: /set_city Kyiv"
             )
             return
         try:
-            data = await call_java_api(WEATHER_PATH, {"city": city})
+            data = await call_api(WEATHER_PATH, {"city": city})
             await update.message.reply_text(await format_weather(city, data))
         except Exception as e:
             logger.exception("Weather error: %s", e)
@@ -217,9 +228,9 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if intent == "currency":
-        base = entities.get("currency", "USD")
+        base = entities.get("currency") or user.get("currency") or "USD"
         try:
-            data = await call_java_api(CURRENCY_PATH, {"base": base})
+            data = await call_api(CURRENCY_PATH, {"base": base})
             await update.message.reply_text(await format_currency(data))
         except Exception as e:
             logger.exception("Currency error: %s", e)
@@ -228,14 +239,9 @@ async def free_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     await update.message.reply_text(
         "Я розумію запити про погоду та валюту.\n"
-        "Спробуй:\n"
-        "• Погода Київ\n"
-        "• Курс USD"
+        "Спробуй: Погода Київ або Курс USD"
     )
 
-
-           
-           
            
 
 
@@ -248,6 +254,17 @@ def telegram_run():
     app.add_handler(CommandHandler("start", start_command ))
     app.add_handler(CommandHandler("weather", weather_command ))
     app.add_handler(CommandHandler("currency", currency_command))
-    app.add_handler(MessageHandler(filters.TEXT &  ~filters.COMMAND, free_text_handler))
+    app.add_handler(CommandHandler("profile", profile_command))
+    app.add_handler(CommandHandler("settings", settings_command))
+    app.add_handler(CommandHandler("set_city", _make_set_handler("city")))
+    app.add_handler(CommandHandler("set_currency", _make_set_handler("currency")))
+    app.add_handler(CommandHandler("set_language", _make_set_handler("language")))
+    app.add_handler(CommandHandler("set_timeformat", _make_set_handler("time_format")))
+    # app.add_handler(MessageHandler(
+    #     filters.TEXT & ~filters.COMMAND, receive_setting_value
+    # ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND, free_text_handler
+    ))
     logger.info("Bot started")
     app.run_polling()
